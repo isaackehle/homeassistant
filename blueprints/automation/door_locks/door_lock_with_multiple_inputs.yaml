@@ -3,6 +3,7 @@ blueprint:
   description: >
     Auto-locks when the door has been closed for a period or when presence is away.
     Never locks while open (waits for close with timeout).
+    Any opening or unlocking restarts the closed-door wait, including for the nightly lock.
     Includes per-run debug: traces + system_log + logbook snapshot.
     Supports manual "run now" triggers and override bypass.
     Simplified with helper variables for improved maintainability.
@@ -74,7 +75,8 @@ blueprint:
         minutes: 15
         seconds: 0
       description: >
-        How long must the door be closed before locking?
+        How long must the door be closed, and the lock unlocked, before locking?
+        Opening or unlocking the door starts this wait again.
         Set to 00:00:00 to lock immediately when the door closes.
       selector:
         duration: {}
@@ -173,6 +175,13 @@ variables:
     {% else %}
       {{ is_state(door, 'on') }}
     {% endif %}
+  # door_closed_for in seconds; a duration input can be a mapping or an "HH:MM:SS" string
+  quiet_for: !input door_closed_for
+  quiet_seconds: >-
+    {% if quiet_for is mapping %}{{ timedelta(days=quiet_for.get('days', 0) | int(0),
+    hours=quiet_for.get('hours', 0) | int(0), minutes=quiet_for.get('minutes', 0) | int(0),
+    seconds=quiet_for.get('seconds', 0) | int(0)).total_seconds() | int }}{% else %}{{
+    as_timedelta(quiet_for | string).total_seconds() | int }}{% endif %}
 
 triggers:
   # Door closed long enough
@@ -287,7 +296,8 @@ actions:
   # -------- Main logic --------
   - choose:
       # Case 0: Override just turned OFF — lock immediately if closed & unlocked
-      - conditions:
+      - alias: Override just turned off, lock now if closed and unlocked
+        conditions:
           - condition: trigger
             id: override_changed
           - condition: template
@@ -303,8 +313,11 @@ actions:
             target:
               entity_id: !input lock_entity
 
-      # Case 1: Door closed enough — lock (if unlocked)
-      - conditions:
+      # Case 1: Door closed, left unlocked, or night time — lock once the door has
+      # been closed AND unlocked for door_closed_for. The unlock and night triggers know
+      # nothing about recent openings, so the wait below checks the live states.
+      - alias: Door closed, left unlocked, or night time - lock once the door has been unused long enough
+        conditions:
           - condition: or
             conditions:
               - condition: and
@@ -319,6 +332,10 @@ actions:
                     value_template: '{{ not (contact_open_is_on | bool) }}'
                   - condition: trigger
                     id: door_closed_on
+              - condition: trigger
+                id: night_time
+              - condition: trigger
+                id: unlocked_while_closed
           - condition: state
             entity_id: !input lock_entity
             state: 'unlocked'
@@ -326,14 +343,30 @@ actions:
             value_template: '{{ door_is_closed }}'
         sequence:
           - delay: !input grace_before_lock
-          - condition: template
-            value_template: '{{ door_is_closed }}'
+          - alias: Wait until the door has been closed and unlocked long enough (stop waiting if opened, locked or overridden)
+            wait_template: >
+              {% set closed = 'off' if contact_open_is_on | bool else 'on' %}
+              {% set quiet = timedelta(seconds=quiet_seconds | int) %}
+              {{ not is_state(door, closed)
+                 or not is_state(lock, 'unlocked')
+                 or is_state(is_override_enabled, 'on')
+                 or (now() - states[door].last_changed >= quiet
+                     and now() - states[lock].last_changed >= quiet) }}
+          # door_is_closed was rendered at trigger time, so check the live states here
+          - alias: Door is still closed and unlocked, override is off (live check)
+            condition: template
+            value_template: >
+              {% set closed = 'off' if contact_open_is_on | bool else 'on' %}
+              {{ is_state(door, closed)
+                 and is_state(lock, 'unlocked')
+                 and not is_state(is_override_enabled, 'on') }}
           - action: 'lock.lock'
             target:
               entity_id: !input lock_entity
 
       # Case 2: Away — lock only if/when door is closed
-      - conditions:
+      - alias: Away, lock only if or when the door is closed
+        conditions:
           - condition: trigger
             id: away
           - condition: state
@@ -389,7 +422,8 @@ actions:
               entity_id: !input lock_entity
 
       # Case 3: Run now trigger — lock if closed & unlocked
-      - conditions:
+      - alias: Run now, lock if closed and unlocked
+        conditions:
           - condition: trigger
             id: run_now_trigger
           - condition: state
@@ -398,40 +432,6 @@ actions:
           - condition: template
             value_template: '{{ door_is_closed }}'
         sequence:
-          - action: 'lock.lock'
-            target:
-              entity_id: !input lock_entity
-
-      # Case 4: Night-time auto-lock
-      - conditions:
-          - condition: trigger
-            id: night_time
-          - condition: state
-            entity_id: !input lock_entity
-            state: 'unlocked'
-          - condition: template
-            value_template: '{{ door_is_closed }}'
-        sequence:
-          - delay: !input grace_before_lock
-          - condition: template
-            value_template: '{{ door_is_closed }}'
-          - action: 'lock.lock'
-            target:
-              entity_id: !input lock_entity
-
-      # Case 5: Unlocked while door closed for too long — lock
-      - conditions:
-          - condition: trigger
-            id: unlocked_while_closed
-          - condition: state
-            entity_id: !input lock_entity
-            state: 'unlocked'
-          - condition: template
-            value_template: '{{ door_is_closed }}'
-        sequence:
-          - delay: !input grace_before_lock
-          - condition: template
-            value_template: '{{ door_is_closed }}'
           - action: 'lock.lock'
             target:
               entity_id: !input lock_entity
