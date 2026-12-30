@@ -48,6 +48,43 @@ A comprehensive Home Assistant blueprint for automatic door locking with safety 
 
 ## Logic Flow
 
+```mermaid
+flowchart TD
+    T1["Door closed for door_closed_for"] --> O
+    T2["Unlocked for relock_after_unlocked"] --> O
+    T3["Night time reached"] --> O
+    T4["Away for away_for"] --> O
+    T5["Override changed"] --> O
+    T6["Run now pressed"] --> O
+
+    O{"Override ON?"} -- Yes --> X(["Stop, don't lock"])
+    O -- No --> U{"Lock is unlocked?"}
+    U -- No --> X
+    U -- Yes --> W{"Which trigger?"}
+
+    W -- "Override turned OFF, or run now" --> N{"Door closed?"}
+    N -- No --> X
+    N -- Yes --> L(["Lock the door"])
+
+    W -- "Door closed, left unlocked, or night time" --> C{"Door closed?"}
+    C -- No --> X
+    C -- Yes --> G["Wait grace_before_lock"]
+    G --> Q["Wait until closed AND unlocked for door_closed_for<br/>Ends early if opened, locked or overridden"]
+    Q --> R{"Still closed, unlocked, override OFF?"}
+    R -- No --> X
+    R -- Yes --> L
+
+    W -- Away --> A{"Door closed when the trigger fired?"}
+    A -- No --> AW["Wait for it to close, up to away_wait_timeout"] --> X
+    A -- Yes --> P{"Still away?"}
+    P -- No --> X
+    P -- Yes --> AG["Wait grace_before_lock"] --> L
+```
+
+Any new trigger restarts the automation from the top and cancels a pending wait (`mode: restart`).
+
+> **Known issue (away path):** the door state is read once, when the trigger fires. If the door is open at that moment, the automation waits for it to close but then stops without locking. If the door is opened during the grace period, the lock command is still sent.
+
 ### Case 0: Override Disabled
 - Trigger: Override boolean turned OFF
 - Condition: Door is closed AND lock is unlocked
@@ -66,9 +103,8 @@ A comprehensive Home Assistant blueprint for automatic door locking with safety 
 - Trigger: Presence has been away for configured duration
 - Condition: Lock is unlocked
 - Logic:
-  - If door is open, wait for it to close (up to timeout)
-  - If door doesn't close, give up (safety)
-  - If door closes, verify presence still away
+  - If door is open, wait for it to close (up to timeout), then stop (see the known issue above)
+  - If door is closed, verify presence still away
   - Wait final grace period, then lock
 
 ### Case 3: Run Now
