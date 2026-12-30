@@ -30,7 +30,7 @@ A comprehensive Home Assistant blueprint for automatic door locking with safety 
 ### Configuration
 
 - **Away state**: State value indicating presence is away (default: "not_home")
-- **Door closed for**: How long door must be closed before locking (default: 15 min)
+- **Door closed for**: How long the door must be closed, and the lock unlocked, before locking (default: 15 min). Opening or unlocking the door starts this wait again
 - **Away for**: Grace period after going away before locking (default: 5 min)
 - **Closed stability time**: How long door must stay closed to be considered stable (default: 30 sec)
 - **Max wait for close (when away)**: Timeout for waiting for door to close when away (default: 10 min)
@@ -48,40 +48,69 @@ A comprehensive Home Assistant blueprint for automatic door locking with safety 
 
 ## Logic Flow
 
+```mermaid
+flowchart TD
+    T1["Door closed for door_closed_for"] --> O
+    T2["Unlocked for relock_after_unlocked"] --> O
+    T3["Night time reached"] --> O
+    T4["Away for away_for"] --> O
+    T5["Override changed"] --> O
+    T6["Run now pressed"] --> O
+
+    O{"Override ON?"} -- Yes --> X(["Stop, don't lock"])
+    O -- No --> U{"Lock is unlocked?"}
+    U -- No --> X
+    U -- Yes --> W{"Which trigger?"}
+
+    W -- "Override turned OFF, or run now" --> N{"Door closed?"}
+    N -- No --> X
+    N -- Yes --> L(["Lock the door"])
+
+    W -- "Door closed, left unlocked, or night time" --> C{"Door closed?"}
+    C -- No --> X
+    C -- Yes --> G["Wait grace_before_lock"]
+    G --> Q["Wait until closed AND unlocked for door_closed_for<br/>Ends early if opened, locked or overridden"]
+    Q --> R{"Still closed, unlocked, override OFF?"}
+    R -- No --> X
+    R -- Yes --> L
+
+    W -- Away --> A{"Door closed when the trigger fired?"}
+    A -- No --> AW["Wait for it to close, up to away_wait_timeout"] --> X
+    A -- Yes --> P{"Still away?"}
+    P -- No --> X
+    P -- Yes --> AG["Wait grace_before_lock"] --> L
+```
+
+Any new trigger restarts the automation from the top and cancels a pending wait (`mode: restart`).
+
+> **Known issue (away path):** the door state is read once, when the trigger fires. If the door is open at that moment, the automation waits for it to close but then stops without locking. If the door is opened during the grace period, the lock command is still sent.
+
 ### Case 0: Override Disabled
 - Trigger: Override boolean turned OFF
 - Condition: Door is closed AND lock is unlocked
 - Action: Lock immediately
 
-### Case 1: Door Closed Long Enough
-- Trigger: Door has been closed for configured duration
-- Condition: Lock is unlocked AND door still closed
-- Action: Wait final grace period, then lock
+### Case 1: Door Closed, Left Unlocked, or Night-time
+- Triggers:
+  - Door has been closed for `door_closed_for`
+  - Lock has been `unlocked` for `relock_after_unlocked` (default 15 minutes). Covers arrival auto-unlocks and manual unlocks where the door is never opened. Use a long duration (e.g. 12 hours) to effectively disable it
+  - Configured night time (default 21:00)
+- Condition: Door is closed AND lock is unlocked
+- Action: Wait the grace period, then wait until the door has been closed and unlocked for `door_closed_for`, then lock
+- Opening the door, locking it, or turning the override ON ends the wait without locking. If the door was used recently, the night-time lock happens later than the configured time
 
 ### Case 2: Presence Away
 - Trigger: Presence has been away for configured duration
 - Condition: Lock is unlocked
 - Logic:
-  - If door is open, wait for it to close (up to timeout)
-  - If door doesn't close, give up (safety)
-  - If door closes, verify presence still away
+  - If door is open, wait for it to close (up to timeout), then stop (see the known issue above)
+  - If door is closed, verify presence still away
   - Wait final grace period, then lock
 
 ### Case 3: Run Now
 - Trigger: Run now sensor activated
 - Condition: Door is closed AND lock is unlocked
 - Action: Lock immediately (no grace period)
-
-### Case 4: Night-time
-- Trigger: configured night time (default 21:00)
-- Condition: Door is closed AND lock is unlocked
-- Action: Wait grace period, re-check, lock
-
-### Case 5: Unlocked While Closed (re-lock)
-- Trigger: Lock has been `unlocked` for `relock_after_unlocked` (default 15 minutes)
-- Condition: Door is closed AND lock is still unlocked
-- Action: Wait grace period, re-check, lock
-- Covers arrival auto-unlocks and manual unlocks where the door is never opened. Use a long duration (e.g. 12 hours) to effectively disable it.
 
 ## Safety Features
 
